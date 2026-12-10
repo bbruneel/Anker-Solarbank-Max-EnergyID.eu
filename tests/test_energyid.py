@@ -266,6 +266,75 @@ async def test_post_with_token_retry_refreshes_on_401(
     assert second_kwargs["twin_id"] == "twin-fresh"
 
 
+@pytest.mark.asyncio
+async def test_post_with_token_retry_refreshes_on_5xx(
+    mock_config: ProvisioningConfig, tmp_path
+) -> None:
+    """Opaque EnergyID/Service Bus 500s trigger one /hello refresh + retry."""
+    db_path = tmp_path / "token.db"
+    await token_store.ensure_db(db_path)
+
+    cached_exp = int(time.time()) + 7200
+    await token_store.store_token(
+        {
+            "bearer_token": "SharedAccessSignature sr=cached&sig=x&se=1&skn=k",
+            "twin_id": "twin-cached",
+            "exp": cached_exp,
+            "webhook_url": "https://hooks.example.com/stale-env-style",
+        },
+        db_path,
+    )
+
+    fresh_exp = int(time.time()) + 10800
+    fresh_authorization = _make_sas(fresh_exp)
+    hello_tokens = {
+        "bearer_token": fresh_authorization,
+        "twin_id": "twin-fresh",
+        "exp": fresh_exp,
+        "webhook_url": "https://hooks.example.com/from-hello",
+        "upload_interval_seconds": 60,
+    }
+
+    session = MagicMock()
+    with (
+        patch(
+            "energyid_monitor.energyid.post_webhook_in",
+            new_callable=AsyncMock,
+        ) as mock_post,
+        patch(
+            "energyid_monitor.energyid.call_hello",
+            new_callable=AsyncMock,
+            return_value=hello_tokens,
+        ) as mock_hello,
+    ):
+        mock_post.side_effect = [
+            RuntimeError("Webhook-in failed (500): "),
+            {"ok": True},
+        ]
+
+        result = await _post_with_token_retry(
+            session,
+            mock_config,
+            payload=[{"ts": 1, "bat": 1.0}],
+            db_path=db_path,
+        )
+
+    assert result == {"ok": True}
+    mock_hello.assert_called_once()
+    assert mock_post.call_count == 2
+    assert mock_post.call_args_list[0].kwargs["webhook_url"] == (
+        "https://hooks.example.com/stale-env-style"
+    )
+    assert mock_post.call_args_list[1].kwargs["webhook_url"] == (
+        "https://hooks.example.com/from-hello"
+    )
+    assert mock_post.call_args_list[1].kwargs["bearer_token"] == fresh_authorization
+
+    stored = await token_store.get_latest_token(db_path)
+    assert stored is not None
+    assert stored["webhook_url"] == "https://hooks.example.com/from-hello"
+
+
 def test_effective_upload_interval_max_and_override() -> None:
     assert effective_upload_interval(300, 900, override=False) == 900
     assert effective_upload_interval(900, 300, override=False) == 900

@@ -151,8 +151,9 @@ The application uses SQLite (`data/token.db`) for EnergyID tokens and an offline
 
 - Schema migrations in `dbscripts/` run automatically on first use
 - `/hello` returns an Azure SharedAccessSignature in `headers.authorization` (EnergyID no longer uses JWT bearer tokens for this webhook). Expiry is taken from the SAS `se` parameter
+- The `webhookUrl` from `/hello` is stored with the token and reused on cache hits (env `ENERGYID_WEBHOOK_URL` is only a fallback for older cache rows)
 - Cached tokens are reused until they are within 1 hour of that expiry
-- HTTP 401 from the webhook triggers an immediate `/hello` refresh and one retry
+- HTTP 401 or 5xx from the webhook triggers an immediate `/hello` refresh and one retry
 
 **Offline queue / batch catch-up**
 

@@ -50,6 +50,7 @@ async def test_store_and_retrieve_token(in_memory_db: str) -> None:
         "bearer_token": "test_bearer_123",
         "twin_id": "test_twin_456",
         "exp": int(time.time()) + 7200,
+        "webhook_url": "https://hooks.example.com/from-hello",
     }
 
     await token_store.store_token(test_token, in_memory_db)
@@ -59,6 +60,34 @@ async def test_store_and_retrieve_token(in_memory_db: str) -> None:
     assert retrieved["bearer_token"] == test_token["bearer_token"]
     assert retrieved["twin_id"] == test_token["twin_id"]
     assert retrieved["exp"] == test_token["exp"]
+    assert retrieved["webhook_url"] == "https://hooks.example.com/from-hello"
+
+
+@pytest.mark.asyncio
+async def test_ensure_db_adds_webhook_url_column_to_legacy_schema(
+    in_memory_db: str,
+) -> None:
+    """Pre-migration tokens tables gain webhook_url without wiping rows."""
+    async with aiosqlite.connect(in_memory_db) as conn:
+        await conn.executescript("""
+            CREATE TABLE tokens (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                bearer_token TEXT NOT NULL,
+                twin_id TEXT NOT NULL,
+                exp INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            """)
+        await conn.commit()
+
+    await token_store.ensure_db(in_memory_db)
+
+    async with aiosqlite.connect(in_memory_db) as conn:
+        cursor = await conn.execute("PRAGMA table_info(tokens)")
+        columns = {row[1] for row in await cursor.fetchall()}
+        await cursor.close()
+    assert "webhook_url" in columns
 
 
 @pytest.mark.asyncio
@@ -169,6 +198,7 @@ async def test_get_or_refresh_uses_cached_valid_token(
         "bearer_token": "cached_bearer",
         "twin_id": "cached_twin",
         "exp": int(time.time()) + 7200,
+        "webhook_url": "https://hooks.example.com/cached-from-hello",
     }
     await token_store.store_token(cached_token, in_memory_db)
 
@@ -179,7 +209,28 @@ async def test_get_or_refresh_uses_cached_valid_token(
         mock_hello.assert_not_called()
         assert result["bearer_token"] == "cached_bearer"
         assert result["twin_id"] == "cached_twin"
-        assert result["webhook_url"] == mock_config["webhook_url"]
+        # Prefer the URL stored with the token, not ENERGYID_WEBHOOK_URL.
+        assert result["webhook_url"] == "https://hooks.example.com/cached-from-hello"
+
+
+@pytest.mark.asyncio
+async def test_get_or_refresh_falls_back_to_env_webhook_when_cached_url_missing(
+    in_memory_db: str, mock_config: ProvisioningConfig
+) -> None:
+    """Legacy token rows without webhook_url still use the env webhook URL."""
+    await token_store.ensure_db(in_memory_db)
+    await token_store.store_token(
+        {
+            "bearer_token": "legacy_bearer",
+            "twin_id": "legacy_twin",
+            "exp": int(time.time()) + 7200,
+            "webhook_url": None,
+        },
+        in_memory_db,
+    )
+
+    result = await get_or_refresh_token(AsyncMock(), mock_config, in_memory_db)
+    assert result["webhook_url"] == mock_config["webhook_url"]
 
 
 @pytest.mark.asyncio
