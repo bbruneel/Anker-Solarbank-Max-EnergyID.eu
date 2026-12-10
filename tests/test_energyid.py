@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import base64
-import json
 import time
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import quote
 
 import aiohttp
 import pytest
@@ -14,6 +13,7 @@ import pytest
 from energyid_monitor import reading_store, token_store
 from energyid_monitor.energyid import (
     ProvisioningConfig,
+    _decode_sas_exp,
     _post_with_token_retry,
     _should_skip_upload,
     call_hello,
@@ -26,16 +26,17 @@ from energyid_monitor.energyid import (
 )
 
 
-def _encode_jwt(payload: dict[str, Any]) -> str:
-    header = (
-        base64.urlsafe_b64encode(b'{"alg":"none","typ":"JWT"}').rstrip(b"=").decode()
+def _make_sas(
+    exp: int,
+    *,
+    sr: str = "https://sbns-energyid-prod.servicebus.windows.net/sbq-webhook-in",
+    sig: str = "testdummiesig",
+    skn: str = "RootManageSharedAccessKey",
+) -> str:
+    """Build an EnergyID-style SharedAccessSignature authorization value."""
+    return (
+        "SharedAccessSignature " f"sr={quote(sr, safe='')}&sig={sig}&se={exp}&skn={skn}"
     )
-    body = (
-        base64.urlsafe_b64encode(json.dumps(payload).encode("utf-8"))
-        .rstrip(b"=")
-        .decode()
-    )
-    return f"Bearer {header}.{body}.sig"
 
 
 @pytest.fixture
@@ -67,18 +68,45 @@ def _mock_response(
     return response
 
 
+def test_decode_sas_exp_reads_se_parameter() -> None:
+    exp = int(time.time()) + 48 * 3600
+    assert _decode_sas_exp(_make_sas(exp)) == exp
+
+
+def test_decode_sas_exp_rejects_non_sas_and_missing_se() -> None:
+    with pytest.raises(ValueError, match="got JWT-like") as jwt_exc:
+        _decode_sas_exp("Bearer eyJhbGciOiJub25lIn0.e30.sig")
+    assert "eyJhbGci" not in str(jwt_exc.value)
+
+    with pytest.raises(ValueError, match="got non-SAS") as other_exc:
+        _decode_sas_exp("not-a-sas secret-material-must-not-appear")
+    assert "secret-material-must-not-appear" not in str(other_exc.value)
+
+    with pytest.raises(ValueError, match="got empty"):
+        _decode_sas_exp("")
+
+    with pytest.raises(ValueError, match="missing se"):
+        _decode_sas_exp(
+            "SharedAccessSignature sr=https%3a%2f%2fexample&sig=abc&skn=key"
+        )
+    with pytest.raises(ValueError, match="not an integer"):
+        _decode_sas_exp(
+            "SharedAccessSignature sr=https%3a%2f%2fexample&sig=abc&se=soon&skn=key"
+        )
+
+
 @pytest.mark.asyncio
 async def test_call_hello_returns_tokens_and_caches_interval(
     mock_config: ProvisioningConfig, tmp_path
 ) -> None:
     db_path = tmp_path / "token.db"
     exp = int(time.time()) + 7200
-    bearer = _encode_jwt({"exp": exp})
+    authorization = _make_sas(exp)
     response = _mock_response(
         status=200,
         json_body={
             "headers": {
-                "authorization": bearer,
+                "authorization": authorization,
                 "x-twin-id": "twin-123",
             },
             "webhookUrl": "https://hooks.example.com/tenant-webhook",
@@ -90,7 +118,7 @@ async def test_call_hello_returns_tokens_and_caches_interval(
 
     result = await call_hello(session, mock_config, db_path)
 
-    assert result["bearer_token"] == bearer
+    assert result["bearer_token"] == authorization
     assert result["twin_id"] == "twin-123"
     assert result["exp"] == exp
     assert result["webhook_url"] == "https://hooks.example.com/tenant-webhook"
@@ -193,9 +221,9 @@ async def test_post_with_token_retry_refreshes_on_401(
     )
 
     fresh_exp = int(time.time()) + 10800
-    fresh_bearer = _encode_jwt({"exp": fresh_exp})
+    fresh_authorization = _make_sas(fresh_exp)
     hello_tokens = {
-        "bearer_token": fresh_bearer,
+        "bearer_token": fresh_authorization,
         "twin_id": "twin-fresh",
         "exp": fresh_exp,
         "webhook_url": "https://hooks.example.com/from-hello",
@@ -234,7 +262,7 @@ async def test_post_with_token_retry_refreshes_on_401(
     assert first_kwargs["webhook_url"] == mock_config["webhook_url"]
     assert first_kwargs["bearer_token"] == "Bearer cached"
     assert second_kwargs["webhook_url"] == "https://hooks.example.com/from-hello"
-    assert second_kwargs["bearer_token"] == fresh_bearer
+    assert second_kwargs["bearer_token"] == fresh_authorization
     assert second_kwargs["twin_id"] == "twin-fresh"
 
 

@@ -197,7 +197,7 @@ The application uses loguru for structured logging with:
 - Automatic log rotation (daily at midnight)
 - Compression of rotated logs (gzip)
 - 30-day retention (old logs automatically deleted)
-- Bearer tokens are automatically masked in logs for security
+- Authorization / SAS tokens are automatically masked in logs for security
 
 The application will automatically create:
 - A `data/` directory with a SQLite database (`token.db`) to cache authentication tokens
@@ -369,7 +369,7 @@ The application uses loguru for structured logging with automatic rotation, comp
 - **Compression**: Rotated logs are automatically compressed with gzip
 - **Retention**: Old logs are automatically deleted after 30 days
 - **Structured format**: Logs include timestamps, log levels, module/function names, and line numbers
-- **Security**: Bearer tokens are automatically masked in all log entries
+- **Security**: Authorization / SAS tokens are automatically masked in all log entries
 
 ### Configuring Log Level
 

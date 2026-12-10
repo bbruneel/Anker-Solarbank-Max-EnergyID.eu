@@ -1,11 +1,11 @@
 import asyncio
-import base64
 import json
 import os
 import sys
 import time
 from pathlib import Path
 from typing import Any, TypedDict
+from urllib.parse import parse_qs
 
 import aiohttp
 from dotenv import load_dotenv
@@ -21,23 +21,45 @@ DEFAULT_UPLOAD_INTERVAL_SECONDS = 900
 DEFAULT_READING_RETENTION_SECONDS = 604800
 WebhookPayload = dict[str, Any] | list[dict[str, Any]]
 
+# EnergyID /hello returns Azure Service Bus SharedAccessSignature auth headers
+# (not JWTs). Docs: https://help.energyid.eu/en/developer/incoming-webhooks/
+SAS_PREFIX = "SharedAccessSignature"
 
-def _decode_jwt_exp(bearer_token: str) -> int:
-    """Extract exp claim from JWT bearer token without verification."""
-    token = bearer_token.replace("Bearer ", "").strip()
-    parts = token.split(".")
-    if len(parts) != 3:
-        raise ValueError("Invalid JWT token format")
 
-    payload_encoded = parts[1]
-    padding = "=" * (4 - len(payload_encoded) % 4)
-    payload_decoded = base64.urlsafe_b64decode(payload_encoded + padding)
-    payload = json.loads(payload_decoded)
+def _decode_sas_exp(authorization: str) -> int:
+    """Extract unix expiry (`se`) from an EnergyID SharedAccessSignature value.
 
-    exp = payload.get("exp")
-    if not exp:
-        raise ValueError("JWT token does not contain exp claim")
-    return int(exp)
+    EnergyID's claimed `/hello` response sets `headers.authorization` to a SAS
+    string. Tokens are valid for about 48 hours; `se` is the signed expiry.
+    Pass the header value through unchanged when POSTing the webhook.
+    """
+    token = authorization.replace("Bearer ", "").strip()
+    if not token.startswith(f"{SAS_PREFIX} "):
+        # Never embed credential bytes in the exception — logger.exception would
+        # persist them even with diagnose=False.
+        if not token:
+            kind = "empty"
+        elif token.count(".") == 2:
+            kind = "JWT-like"
+        else:
+            kind = "non-SAS"
+        raise ValueError(
+            "EnergyID authorization must be a SharedAccessSignature token "
+            f"(got {kind})"
+        )
+
+    # Body is sr=...&sig=...&se=<unix>&skn=...
+    sas_body = token.split(" ", 1)[1]
+    params = parse_qs(sas_body, keep_blank_values=False)
+    se_values = params.get("se")
+    if not se_values or not se_values[0]:
+        raise ValueError("SharedAccessSignature token missing se (expiry) parameter")
+    try:
+        return int(se_values[0])
+    except ValueError as exc:
+        raise ValueError(
+            f"SharedAccessSignature se is not an integer: {se_values[0]!r}"
+        ) from exc
 
 
 def _parse_positive_int_env(name: str, default: int) -> int:
@@ -97,7 +119,11 @@ def effective_upload_interval(
 
 
 class HelloTokens(TypedDict):
-    """Tokens returned from the EnergyID hello endpoint."""
+    """Credentials returned from the EnergyID hello endpoint.
+
+    `bearer_token` holds the `authorization` header value from `/hello`
+    (a SharedAccessSignature string). `exp` is the SAS `se` unix timestamp.
+    """
 
     bearer_token: str
     twin_id: str
@@ -186,9 +212,9 @@ async def call_hello(
         webhook_url = body.get("webhookUrl") or config["webhook_url"]
 
         if not bearer_token or not twin_id:
-            raise RuntimeError("Hello response missing bearer token or twin id")
+            raise RuntimeError("Hello response missing authorization or twin id")
 
-        exp = _decode_jwt_exp(bearer_token)
+        exp = _decode_sas_exp(bearer_token)
         policy = body.get("webhookPolicy") or {}
         raw_interval = policy.get("uploadInterval")
         upload_interval_seconds: int | None = None

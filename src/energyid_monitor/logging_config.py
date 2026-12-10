@@ -58,24 +58,35 @@ _SENSITIVE_ENV_ASSIGN_RE = re.compile(
 _REDACTED = "[REDACTED]"
 
 
-def mask_token(bearer_token: str) -> str:
+def mask_token(authorization: str) -> str:
     """
-    Mask a bearer token for safe logging.
-    Shows first 10 characters and last 4 characters, with ellipsis in between.
+    Mask an EnergyID authorization header value for safe logging.
+
+    EnergyID `/hello` returns a SharedAccessSignature string. Older JWT-style
+    values with a `Bearer ` prefix are still accepted for masking.
+
+    Shows first 10 characters and last 4 characters of the credential body.
     """
-    if not bearer_token:
+    if not authorization:
         return ""
 
-    token = bearer_token.replace("Bearer ", "").strip()
+    raw = authorization.strip()
+    if raw.lower().startswith("bearer "):
+        prefix = "Bearer "
+        token = raw[7:].strip()
+    elif raw.startswith("SharedAccessSignature "):
+        prefix = "SharedAccessSignature "
+        token = raw.split(" ", 1)[1]
+    else:
+        prefix = ""
+        token = raw
 
     if len(token) <= 14:
-        return (
-            f"Bearer {token[:2]}...{token[-2:]}"
-            if len(token) > 4
-            else "Bearer [REDACTED]"
-        )
+        if len(token) > 4:
+            return f"{prefix}{token[:2]}...{token[-2:]}"
+        return f"{prefix}[REDACTED]" if prefix else "[REDACTED]"
 
-    return f"Bearer {token[:10]}...{token[-4:]}"
+    return f"{prefix}{token[:10]}...{token[-4:]}"
 
 
 def mask_secret(

@@ -16,6 +16,20 @@ def test_mask_secret_redacts_short_and_long_values() -> None:
     assert logging_config.mask_secret("abcdefgh") == "ab...gh"
 
 
+def test_mask_token_handles_sas_and_bearer() -> None:
+    sas = (
+        "SharedAccessSignature "
+        "sr=https%3a%2f%2fexample&sig=abcdefghijklmnop&se=123&skn=key"
+    )
+    masked = logging_config.mask_token(sas)
+    assert masked.startswith("SharedAccessSignature ")
+    assert "abcdefghijklmnop" not in masked
+    assert "..." in masked
+
+    bearer = "Bearer eyJhbGciOiJub25lIn0.e30.signaturetail"
+    assert logging_config.mask_token(bearer).startswith("Bearer ")
+
+
 def test_redact_secrets_replaces_env_values(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ENERGYID_KEY", "LIVEKEY123456")
     monkeypatch.setenv("ENERGYID_SECRET", "LIVESECRETVALUE999")
