@@ -85,10 +85,11 @@ Subset selection: `ENERGYID_WEBHOOK_KEYS` (comma-separated) controls which keys 
 Webhook rules to preserve:
 
 - Pass `authorization` and `x-twin-id` headers **exactly** as `/hello` returned them
+- `/hello` authorization is an Azure **SharedAccessSignature** (SAS) string, not a JWT — parse expiry from the SAS `se` query parameter (unix seconds). EnergyID documents ~48 h validity; refresh via `/hello` (and on HTTP 401)
 - Accept HTTP 200 and 201 as success
 - On 401, call `/hello` again and retry once
 - If `/hello` returns `claimCode` / `claimUrl`, fail with a clear “claim this device” message
-- Cache tokens in SQLite with a 1-hour expiry buffer
+- Cache tokens in SQLite with a 1-hour expiry buffer (relative to SAS `se`)
 - Always enqueue each Modbus snapshot; flush all pending rows as one JSON array POST
 - Do not POST more often than the effective upload interval: `max(ENERGYID_UPLOAD_INTERVAL_SECONDS, cached hello uploadInterval)`, or env only when `ENERGYID_UPLOAD_INTERVAL_OVERRIDE=true`
 - When override is false and hello’s interval is not yet cached, call `/hello` once before gating; if that fails, fall back to the env interval (may hit 429)
@@ -117,7 +118,7 @@ Python: **3.11+** (local `.python-version` is 3.12). Package manager: **uv**.
 
 - Match the APsystems repo: `src/` layout, `env.example`, `loguru`, `aiosqlite`, deploy/package/version scripts
 - Keep functions typed; prefer small modules over a HA-style coordinator
-- Never log raw bearer tokens or provisioning credentials (`logging_config.mask_token` / `redact_secrets`; keep loguru `diagnose=False`)
-- Decode/register tests belong in `tests/test_modbus_decode.py`; token cache tests in `tests/test_token_store.py`; reading queue tests in `tests/test_reading_store.py`
+- Never log raw authorization / SAS tokens or provisioning credentials (`logging_config.mask_token` / `redact_secrets`; keep loguru `diagnose=False`)
+- Decode/register tests belong in `tests/test_modbus_decode.py`; EnergyID /hello and webhook tests in `tests/test_energyid.py`; token cache tests in `tests/test_token_store.py`; reading queue tests in `tests/test_reading_store.py`
 - Do not hit the real battery or EnergyID from unit tests
 - When adding registers, update the YAML, the EnergyID mapping (if a predefined key exists), tests, README, and this file
