@@ -179,7 +179,7 @@ rm data/token.db
 
 ## Logging
 
-The application uses loguru with daily rotation, gzip compression, and 30-day retention. Bearer tokens are masked in log output.
+The application uses loguru with daily rotation, gzip compression, and 30-day retention. Bearer tokens are masked for intentional debug logs; provisioning key/secret values are scrubbed from log messages; exception diagnostics (`diagnose`) are off so frame locals (including credentials) are never written to the log file.
 
 ```bash
 ENERGYID_LOG_LEVEL=DEBUG

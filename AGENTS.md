@@ -117,7 +117,7 @@ Python: **3.11+** (local `.python-version` is 3.12). Package manager: **uv**.
 
 - Match the APsystems repo: `src/` layout, `env.example`, `loguru`, `aiosqlite`, deploy/package/version scripts
 - Keep functions typed; prefer small modules over a HA-style coordinator
-- Never log raw bearer tokens (`logging_config.mask_token`)
+- Never log raw bearer tokens or provisioning credentials (`logging_config.mask_token` / `redact_secrets`; keep loguru `diagnose=False`)
 - Decode/register tests belong in `tests/test_modbus_decode.py`; token cache tests in `tests/test_token_store.py`; reading queue tests in `tests/test_reading_store.py`
 - Do not hit the real battery or EnergyID from unit tests
 - When adding registers, update the YAML, the EnergyID mapping (if a predefined key exists), tests, README, and this file
