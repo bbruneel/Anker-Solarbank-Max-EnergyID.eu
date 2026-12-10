@@ -258,6 +258,26 @@ class ActiveCredentials(TypedDict):
     webhook_url: str
 
 
+def _credentials_from_hello(hello_response: HelloTokens) -> ActiveCredentials:
+    """Map a /hello response to ActiveCredentials (and the StoredToken shape)."""
+    return {
+        "bearer_token": hello_response["bearer_token"],
+        "twin_id": hello_response["twin_id"],
+        "exp": hello_response["exp"],
+        "webhook_url": hello_response["webhook_url"],
+    }
+
+
+def _stored_token_from_hello(hello_response: HelloTokens) -> token_store.StoredToken:
+    """Persistable token row including the hello webhookUrl."""
+    return {
+        "bearer_token": hello_response["bearer_token"],
+        "twin_id": hello_response["twin_id"],
+        "exp": hello_response["exp"],
+        "webhook_url": hello_response["webhook_url"],
+    }
+
+
 async def get_or_refresh_token(
     session: aiohttp.ClientSession,
     config: ProvisioningConfig,
@@ -265,39 +285,33 @@ async def get_or_refresh_token(
 ) -> ActiveCredentials:
     """Get a valid token from cache or fetch a new one if missing/expired.
 
-    When a fresh `/hello` response is used, the webhook URL from that response
-    is preferred (falling back to ENERGYID_WEBHOOK_URL). Cached tokens reuse
-    the configured webhook URL from the environment.
+    EnergyID docs: store and reuse webhookUrl, authorization, and x-twin-id from
+    `/hello` together — any of them may change on refresh. Cached rows therefore
+    prefer the stored webhook_url, falling back to ENERGYID_WEBHOOK_URL only for
+    pre-migration rows that lack it.
     """
     await token_store.ensure_db(db_path)
     cached = await token_store.get_latest_token(db_path)
 
     if cached and token_store.is_token_valid(cached):
-        logger.info("Using cached token (valid)")
+        webhook_url = cached.get("webhook_url") or config["webhook_url"]
+        logger.info("Using cached token (valid); webhook={}", webhook_url)
         return {
             "bearer_token": cached["bearer_token"],
             "twin_id": cached["twin_id"],
             "exp": cached["exp"],
-            "webhook_url": config["webhook_url"],
+            "webhook_url": webhook_url,
         }
 
     logger.info(
         "Fetching new token from hello endpoint (cache miss or expired/expiring)"
     )
     hello_response = await call_hello(session, config, db_path)
-    new_token: token_store.StoredToken = {
-        "bearer_token": hello_response["bearer_token"],
-        "twin_id": hello_response["twin_id"],
-        "exp": hello_response["exp"],
-    }
-    await token_store.store_token(new_token, db_path)
-    logger.info("New token stored in database")
-    return {
-        "bearer_token": hello_response["bearer_token"],
-        "twin_id": hello_response["twin_id"],
-        "exp": hello_response["exp"],
-        "webhook_url": hello_response["webhook_url"],
-    }
+    await token_store.store_token(_stored_token_from_hello(hello_response), db_path)
+    logger.info(
+        "New token stored in database; webhook={}", hello_response["webhook_url"]
+    )
+    return _credentials_from_hello(hello_response)
 
 
 async def post_webhook_in(
@@ -331,13 +345,32 @@ async def post_webhook_in(
             return {"status": resp.status, "body": text}
 
 
+def _is_retryable_webhook_server_error(exc: Exception) -> bool:
+    """True for HTTP 5xx webhook failures (empty EnergyID/Service Bus faults)."""
+    if not isinstance(exc, RuntimeError):
+        return False
+    message = str(exc)
+    return message.startswith("Webhook-in failed (5")
+
+
+async def _refresh_credentials_from_hello(
+    session: aiohttp.ClientSession,
+    config: ProvisioningConfig,
+    db_path: str | Path,
+) -> ActiveCredentials:
+    """Force a /hello refresh, persist the result, and return active credentials."""
+    hello_response = await call_hello(session, config, db_path)
+    await token_store.store_token(_stored_token_from_hello(hello_response), db_path)
+    return _credentials_from_hello(hello_response)
+
+
 async def _post_with_token_retry(
     session: aiohttp.ClientSession,
     config: ProvisioningConfig,
     payload: WebhookPayload,
     db_path: str | Path = token_store.DEFAULT_DB_PATH,
 ) -> dict:
-    """Post webhook data, refreshing the token once on HTTP 401."""
+    """Post webhook data, refreshing credentials once on HTTP 401 or 5xx."""
     credentials = await get_or_refresh_token(session, config, db_path)
     try:
         return await post_webhook_in(
@@ -349,19 +382,32 @@ async def _post_with_token_retry(
         )
     except PermissionError:
         logger.warning("Webhook returned 401; refreshing EnergyID token and retrying")
-        hello_response = await call_hello(session, config, db_path)
-        new_token: token_store.StoredToken = {
-            "bearer_token": hello_response["bearer_token"],
-            "twin_id": hello_response["twin_id"],
-            "exp": hello_response["exp"],
-        }
-        await token_store.store_token(new_token, db_path)
+        credentials = await _refresh_credentials_from_hello(session, config, db_path)
         return await post_webhook_in(
             session,
-            bearer_token=new_token["bearer_token"],
-            twin_id=new_token["twin_id"],
+            bearer_token=credentials["bearer_token"],
+            twin_id=credentials["twin_id"],
             payload=payload,
-            webhook_url=hello_response["webhook_url"],
+            webhook_url=credentials["webhook_url"],
+        )
+    except Exception as exc:
+        # Cached env webhook URL (or a rotated twin/SAS pair) can yield opaque
+        # 5xx from EnergyID after a successful first upload that used /hello's
+        # webhookUrl. Refresh once so authorization, twin-id, and URL stay in sync.
+        if not _is_retryable_webhook_server_error(exc):
+            raise
+        logger.warning(
+            "Webhook returned server error ({}); refreshing EnergyID credentials "
+            "and retrying once",
+            exc,
+        )
+        credentials = await _refresh_credentials_from_hello(session, config, db_path)
+        return await post_webhook_in(
+            session,
+            bearer_token=credentials["bearer_token"],
+            twin_id=credentials["twin_id"],
+            payload=payload,
+            webhook_url=credentials["webhook_url"],
         )
 
 
